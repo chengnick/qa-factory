@@ -147,3 +147,13 @@ amendments:
     affects_frozen_fields: []
     changes: {}
     evaluation_impact: none
+
+  - id: A13
+    date: 2026-11-30
+    commits: []
+    files: [observability/instrument.py, llm/adapters/gemini.py, evaluation/differential.py, tests/observability/test_attributes.py, tests/observability/test_json_exporter.py, tests/llm/test_gemini_adapter.py]
+    change: "standard OpenTelemetry GenAI attributes added (open-telemetry/semantic-conventions-genai, read 2026-11-29, docs link semconv v1.45.0; all gen_ai.* still Development): gen_ai.provider.name on llm.chat (GeminiClient declares gcp.gemini, clients without provider_name get _OTHER); gen_ai.operation.name=invoke_agent and gen_ai.agent.name on agent.* spans; gen_ai.operation.name=invoke_workflow on qa.run; gen_ai.tool.type=function on tool.* spans; error.type on every span set to ERROR (provider HTTP code when known, else exception class; exit_code_N for failed tool results; the differential status for evaluation spans). Span names are unchanged"
+    reason: "owner's request (2026-11-30, exception to the feature freeze): traces readable by standard GenAI backends without the external adapter; span names kept so classification, analysis scripts and the recorded traces keep working"
+    affects_frozen_fields: []
+    changes: {}
+    evaluation_impact: none on the 90 Phase 5 runs (already recorded); later runs carry the extra attributes; span names, statuses, qa.* attributes, classification and verdict logic unchanged

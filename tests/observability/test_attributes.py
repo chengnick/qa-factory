@@ -115,3 +115,32 @@ def test_large_content_is_truncated_in_event_and_kept_in_artifact(harness):
     stored = [v for (t, s, kind), v in harness.sink.items.items() if kind == "stdout" and s == format(span.context.span_id, "016x")]
     assert stored == [big]
     assert "artifact" in event.attributes
+
+
+def test_standard_genai_operation_on_every_genai_span(harness):
+    """Amendment A13: span names stay (classification reads them); the standard attributes carry the semantics."""
+    harness.run()
+
+    assert harness.one("qa.run").attributes["gen_ai.operation.name"] == "invoke_workflow"
+    for span in harness.spans():
+        if span.name.startswith("agent."):
+            assert span.attributes["gen_ai.operation.name"] == "invoke_agent"
+            assert span.attributes["gen_ai.agent.name"] == span.name.removeprefix("agent.")
+        if span.name.startswith("tool."):
+            assert span.attributes["gen_ai.tool.type"] == "function"
+        if span.name == "llm.chat":
+            assert span.attributes["gen_ai.provider.name"] == "_OTHER"  # FakeLLM declares no provider_name
+        if span.name == "attempt":
+            assert "gen_ai.operation.name" not in span.attributes  # retries are not a GenAI operation
+
+
+def test_error_spans_carry_error_type(harness):
+    harness.run(scenario="defect")
+
+    errors = [s for s in harness.spans() if s.status.status_code is StatusCode.ERROR]
+    assert errors and all("error.type" in s.attributes for s in errors)
+    span = harness.one("tool.pytest")
+    assert span.attributes["error.type"] == "exit_code_1"
+    (attempt,) = harness.children(span)
+    assert attempt.attributes["error.type"] == "exit_code_1"
+    assert all("error.type" not in s.attributes for s in harness.spans() if s.status.status_code is not StatusCode.ERROR)

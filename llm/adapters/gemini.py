@@ -49,6 +49,9 @@ def _build_client(api_key: str, timeout_s: float) -> Any:
 
 
 class GeminiClient:
+    # gen_ai.provider.name for the AI Studio endpoint (generativelanguage.googleapis.com); read by TracedLLM.
+    provider_name = "gcp.gemini"
+
     def __init__(
         self,
         model: str = DEFAULT_MODEL,
@@ -100,6 +103,12 @@ class GeminiClient:
 
 
 def _map_api_error(exc: errors.APIError) -> LLMError:
+    err = _classify_api_error(exc)
+    err.status_code = exc.code  # becomes error.type on the span (observability.instrument.error_type_of)
+    return err
+
+
+def _classify_api_error(exc: errors.APIError) -> LLMError:
     message = redact(f"Gemini API error {exc.code}: {exc.message}")
     if exc.code == 429:
         return LLMRateLimitError(message)
