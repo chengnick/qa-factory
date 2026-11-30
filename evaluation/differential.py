@@ -21,9 +21,8 @@ from pathlib import Path
 from typing import Any, ContextManager
 
 from agents.contracts import AutomationResult
-from opentelemetry.trace import Status, StatusCode
 
-from observability.instrument import Instrumentation, TracedToolRegistry, start_span
+from observability.instrument import Instrumentation, TracedToolRegistry, set_error, start_span
 from observability.redact import redact
 from sut.launcher import SUTStartupError, running_sut
 from tools.factory import real_tools
@@ -159,7 +158,7 @@ def run_build(
                 run = tools.call(tool, paths=list(paths))
             except ToolError as exc:
                 result.status, result.reason = "INCOMPLETE", f"{tool}: {type(exc).__name__}: {exc}"
-                span.set_status(Status(StatusCode.ERROR, result.reason))
+                set_error(span, result.reason, result.status)
                 log_lines.append(f"===== {tool} {' '.join(paths)} -> {result.reason}")
                 break
             result.results.extend(run.data.get("results", []))
@@ -176,7 +175,7 @@ def run_build(
 
 def _env_blocked(result: BuildResult, span: Any, reason: str) -> BuildResult:
     result.status, result.reason = "ENV_BLOCKED", reason
-    span.set_status(Status(StatusCode.ERROR, reason))
+    set_error(span, reason, result.status)
     span.set_attribute("qa.failure.layer", "ENV")
     span.set_attribute("qa.failure.symptom", "CONNECTION")
     span.set_attribute("qa.failure.rule", "R1")
@@ -275,7 +274,7 @@ def run_differential(
         for key, value in result.counts.items():
             span.set_attribute(f"qa.eval.{key}", value)
         if result.status != "COMPLETE":
-            span.set_status(Status(StatusCode.ERROR, result.reason or result.status))
+            set_error(span, result.reason or result.status, result.status)
     (workspace / "differential.json").write_text(json.dumps(result.to_json(), ensure_ascii=False, indent=2), encoding="utf-8")
     return result
 

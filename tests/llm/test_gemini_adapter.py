@@ -230,3 +230,25 @@ def test_non_provider_llm_error_is_not_provider(harness):
     assert result.verdict == "TEST_BROKEN"
     assert harness.one("qa.run").attributes["qa.failure.rule"] == "R20"
     assert "qa.failure.layer" not in harness.one("llm.chat").attributes
+
+
+@pytest.mark.parametrize(
+    "error, error_type",
+    [
+        (_api_error(429), "429"),
+        (_api_error(503), "503"),
+        (_api_error(400), "400"),
+        (httpx.ReadTimeout("slow"), "LLMTimeoutError"),
+        (httpx.ConnectError("refused"), "LLMConnectionError"),
+    ],
+)
+def test_llm_span_follows_genai_semconv_on_failure(harness, error, error_type):
+    """Amendment A13: gen_ai.provider.name (Required) and error.type (Stable, low-cardinality: HTTP code when known)."""
+    llm, _ = _client(error)
+
+    harness.run(llm=llm)
+
+    llm_span = harness.one("llm.chat")
+    assert llm_span.attributes["gen_ai.provider.name"] == "gcp.gemini"
+    assert llm_span.attributes["error.type"] == error_type
+    assert harness.one("qa.run").attributes["error.type"] == error_type

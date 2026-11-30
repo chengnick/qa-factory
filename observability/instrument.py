@@ -167,9 +167,33 @@ def provider_rule(exc: BaseException) -> str | None:
     return None
 
 
+# OpenTelemetry GenAI semantic conventions (open-telemetry/semantic-conventions-genai, read 2026-11-29; docs link
+# semconv v1.45.0). All gen_ai.* names are still "Development" and may be renamed; error.type is Stable.
+# Span names (qa.run, agent.*, llm.chat, tool.*) are kept on purpose: classification and analysis read them, and
+# the recorded traces use them. The standard attributes below carry the semantics instead (amendment A13).
+ERROR_TYPE = "error.type"
+PROVIDER_FALLBACK = "_OTHER"  # client that does not declare provider_name (e.g. FakeLLM in tests)
+
+
+def error_type_of(exc: BaseException) -> str:
+    """error.type must be low-cardinality: the provider's HTTP status code when known, else the exception class."""
+    code = getattr(exc, "status_code", None)
+    return str(code) if isinstance(code, int) else type(exc).__name__
+
+
+def tool_error_type(result: ToolResult) -> str:
+    return f"exit_code_{result.exit_code}" if result.exit_code is not None else "tool_failed"
+
+
+def set_error(span: Span, description: str, error_type: str) -> None:
+    """Every ERROR status goes with an error.type, so standard backends and attribution can group failures."""
+    span.set_status(Status(StatusCode.ERROR, description))
+    span.set_attribute(ERROR_TYPE, error_type)
+
+
 def mark_error(inst: Instrumentation, span: Span, exc: BaseException) -> None:
     message = redact(f"{type(exc).__name__}: {exc}")
-    span.set_status(Status(StatusCode.ERROR, message))
+    set_error(span, message, error_type_of(exc))
     event: dict[str, Any] = {"exception.type": type(exc).__name__, "exception.message": redact(str(exc))}
     if upstream := getattr(exc, "upstream", None):
         event["exception.upstream"] = upstream
@@ -242,6 +266,7 @@ def with_retry(
     inst: Instrumentation,
     *,
     failure_of: Callable[[T], str | None] = lambda _: None,
+    error_type_of_result: Callable[[T], str] = lambda _: "_OTHER",
 ) -> RetryOutcome[T]:
     """The only sanctioned retry loop. Each try is an `attempt` child span with qa.retry.attempt = 1..n.
 
@@ -254,7 +279,7 @@ def with_retry(
             with start_span(inst, "attempt", {"qa.retry.attempt": attempt}) as span:
                 result = fn()
                 if message := failure_of(result):
-                    span.set_status(Status(StatusCode.ERROR, redact(message)))
+                    set_error(span, redact(message), error_type_of_result(result))
             return RetryOutcome(result, attempt)
         except policy.retry_on as exc:
             if attempt == policy.max_attempts:
@@ -286,7 +311,11 @@ class TracedLLM:
         self.model = llm.model
 
     def chat(self, messages: Sequence[Message]) -> ChatResponse:
-        attrs: dict[str, Any] = {"gen_ai.operation.name": "chat", "gen_ai.request.model": self.model}
+        attrs: dict[str, Any] = {
+            "gen_ai.operation.name": "chat",
+            "gen_ai.provider.name": getattr(self._llm, "provider_name", None) or PROVIDER_FALLBACK,  # Required
+            "gen_ai.request.model": self.model,
+        }
         temperature = getattr(self._llm, "temperature", None)
         if temperature is not None:
             attrs["gen_ai.request.temperature"] = temperature
@@ -333,7 +362,12 @@ class TracedToolRegistry:
 
     def call_as(self, agent: str | None, name: str, args: Mapping[str, Any], precheck: Callable[[], None] | None = None) -> ToolResult:
         args = dict(args)
-        attrs: dict[str, Any] = {"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": name, "qa.tool.name": name}
+        attrs: dict[str, Any] = {
+            "gen_ai.operation.name": "execute_tool",
+            "gen_ai.tool.name": name,
+            "gen_ai.tool.type": "function",
+            "qa.tool.name": name,
+        }
         if agent is not None:
             attrs["qa.agent.name"] = agent
         if self.round is not None:
@@ -351,7 +385,7 @@ class TracedToolRegistry:
             tool.validate(args)  # a schema violation never reaches the tool
             invoke = lambda: tool.fn(**args)  # noqa: E731
             if tool.retry.max_attempts > 1:
-                outcome = with_retry(invoke, tool.retry, self._inst, failure_of=_tool_failure)
+                outcome = with_retry(invoke, tool.retry, self._inst, failure_of=_tool_failure, error_type_of_result=tool_error_type)
                 result, attempts = outcome.value, outcome.attempts
             else:
                 result, attempts = invoke(), 1
@@ -400,7 +434,7 @@ class TracedToolRegistry:
         _scan_secret(self._inst, "tool.stdout", getattr(span, "name", "tool"), result.stdout)
         record_content(self._inst, span, "stdout", result.stdout, tail=True)
         if message := _tool_failure(result):
-            span.set_status(Status(StatusCode.ERROR, redact(message)))
+            set_error(span, redact(message), tool_error_type(result))
 
 
 class AgentTools:
@@ -454,7 +488,8 @@ class TracedAgent(Generic[In, Out]):
         return self._agent
 
     def run(self, inp: In, attributes: Mapping[str, Any] | None = None) -> Out:
-        with start_span(self._inst, f"agent.{self.name}", {"qa.agent.name": self.name, **(attributes or {})}) as span:
+        attrs = {"gen_ai.operation.name": "invoke_agent", "gen_ai.agent.name": self.name, "qa.agent.name": self.name}
+        with start_span(self._inst, f"agent.{self.name}", {**attrs, **(attributes or {})}) as span:
             out = self._agent.run(inp)
             if self._output_attributes:
                 span.set_attributes(dict(self._output_attributes(out)))
@@ -494,7 +529,12 @@ def traced_run(
     prompt_version: str | None = None,
     dataset: str | None = None,
 ) -> Iterator[RunHandle]:
-    attrs: dict[str, Any] = {"qa.run.requirement_id": requirement_id, "qa.run.sut_bugs": list(sut_bugs)}
+    # The pipeline's control flow is fixed in code (the model never chooses the next step): invoke_workflow, not invoke_agent.
+    attrs: dict[str, Any] = {
+        "gen_ai.operation.name": "invoke_workflow",
+        "qa.run.requirement_id": requirement_id,
+        "qa.run.sut_bugs": list(sut_bugs),
+    }
     for key, value in (("qa.run.id", run_id), ("qa.run.prompt_version", prompt_version), ("qa.run.dataset", dataset)):
         if value is not None:
             attrs[key] = value

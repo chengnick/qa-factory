@@ -84,7 +84,8 @@ def test_attempt_spans_serialized_like_spec_example(tmp_dir):
 
     attempts = [s for s in doc["spans"] if s["name"] == "attempt"][:2]
     assert attempts[0]["status"]["code"] == "ERROR"
-    assert attempts[0]["attributes"] == {"qa.retry.attempt": 1, "qa.failure.symptom": "TIMEOUT"}
+    # error.type added by amendment A13 (OTel: every ERROR status carries a low-cardinality error.type)
+    assert attempts[0]["attributes"] == {"qa.retry.attempt": 1, "qa.failure.symptom": "TIMEOUT", "error.type": "ToolTimeoutError"}
     assert attempts[1]["status"] == {"code": "OK", "message": None}
     assert attempts[0]["duration_ms"] == 3200.0
 
